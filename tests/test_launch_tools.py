@@ -14,6 +14,7 @@ def _setup(tmp_home):
     project.uproject_path = "G:/Proj/A.uproject"
     project.engine_root = "G:/UE"
     project.mcp_port = 8422
+    project.mcp_mode = "remote"
     config.get_active_project.return_value = project
     store = StateStore()
 
@@ -128,3 +129,39 @@ class TestLaunchEditorLoopbackFallback:
         assert "Compile before launch SUCCEEDED" in result
         assert mock_compile.await_args.kwargs["build_target_override"] == "UnrealEditor"
         mock_popen.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_native_mode_starts_builtin_server(self, tmp_home):
+        _, project, tools = _setup(tmp_home)
+        project.mcp_mode = "native"
+        project.mcp_port = 8001
+        fake_paths = MagicMock()
+        fake_paths.engine_root = project.engine_root
+        fake_paths.uproject_path = project.uproject_path
+        fake_paths.editor_exe = "G:/UE/Engine/Binaries/Win64/UnrealEditor.exe"
+        fake_proc = MagicMock()
+        fake_proc.pid = 2468
+        fake_proc._handle = None
+
+        with patch(
+            "unrealhub.tools.launch_tools.UEPathResolver.resolve_from_uproject",
+            return_value=fake_paths,
+        ), patch(
+            "unrealhub.tools.launch_tools.UEPathResolver.get_editor_build_target",
+            return_value="UnrealEditor",
+        ), patch(
+            "unrealhub.tools.launch_tools.find_unreal_editor_processes",
+            return_value=[],
+        ), patch(
+            "unrealhub.tools.launch_tools._compile",
+            new_callable=AsyncMock,
+            return_value="Build SUCCEEDED\\nExit code: 0",
+        ), patch(
+            "unrealhub.tools.launch_tools.subprocess.Popen",
+            return_value=fake_proc,
+        ) as mock_popen:
+            await tools["launch_editor"](wait_for_mcp=False)
+
+        cmd = mock_popen.call_args.args[0]
+        assert "-ModelContextProtocolStartServer" in cmd
+        assert "-ModelContextProtocolPort=8001" in cmd

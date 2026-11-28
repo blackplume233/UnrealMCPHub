@@ -12,7 +12,7 @@ class TestHubConfig:
         cfg = HubConfig()
         assert cfg.projects == {}
         assert cfg.active_project == ""
-        assert cfg.scan_ports == [8422, 8423, 8424, 8425]
+        assert cfg.scan_ports == [8000, 8422, 8423, 8424, 8425]
         assert cfg.plugin_repo == DEFAULT_PLUGIN_REPO
         assert cfg.plugin_local_cache == ""
 
@@ -47,6 +47,17 @@ class TestProjectConfig:
         cfg2 = ProjectConfig()
         assert cfg2.is_configured()
         assert cfg2.get_active_project_name() == "MyProject"
+
+    def test_save_and_load_native_mode(self, tmp_home):
+        cfg = ProjectConfig()
+        entry = cfg.save_project(
+            "NativeProject", "/tmp/Native.uproject", "/tmp/UE", port=8000, mcp_mode="native"
+        )
+        assert entry.mcp_mode == "native"
+
+        cfg2 = ProjectConfig()
+        assert cfg2.get_active_project().mcp_mode == "native"
+        assert cfg2.get_active_project().mcp_port == 8000
 
     def test_multiple_projects(self, tmp_home):
         cfg = ProjectConfig()
@@ -90,7 +101,7 @@ class TestProjectConfig:
     def test_scan_ports(self, tmp_home):
         cfg = ProjectConfig()
         ports = cfg.get_scan_ports()
-        assert ports == [8422, 8423, 8424, 8425]
+        assert ports == [8000, 8422, 8423, 8424, 8425]
         assert ports is not cfg._config.scan_ports
 
     def test_plugin_repo(self, tmp_home):

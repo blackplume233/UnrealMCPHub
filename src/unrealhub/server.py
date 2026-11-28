@@ -1,4 +1,5 @@
 import logging
+import os.path
 from mcp.server.fastmcp import FastMCP
 
 from unrealhub.config import ProjectConfig
@@ -77,28 +78,34 @@ def _prefer_active_project_instance(state: StateStore) -> str | None:
     return None
 
 
-def get_client(instance_id: str | None) -> UEMCPClient | None:
+def get_editor_connection(instance_id: str | None = None):
     state = get_state()
-
     if instance_id is None:
-        preferred_key = _prefer_active_project_instance(state)
-        if preferred_key:
-            instance_id = preferred_key
-        active = state.get_active_instance() if instance_id is None else None
-        if not active:
-            if instance_id is None:
-                return None
-        else:
-            instance_id = active.key
-
-    inst = state.get_instance(instance_id)
+        selected = state.get_selected_instance()
+        instance_id = selected.key if selected else _prefer_active_project_instance(state)
+    inst = state.get_instance(instance_id) if instance_id else state.get_active_instance()
     if not inst or inst.status != "online":
-        return None
+        return inst, None
 
-    if inst.key not in _clients:
-        _clients[inst.key] = UEMCPClient(inst.url)
+    binding = None
+    if inst.project_path:
+        path = os.path.normcase(os.path.normpath(inst.project_path))
+        for project in get_config().list_projects().values():
+            if (project.python_tool and project.mcp_port == inst.port
+                    and os.path.normcase(os.path.normpath(project.uproject_path)) == path):
+                binding = (project.python_tool, project.python_script_parameter)
+                break
 
-    return _clients[inst.key]
+    client = _clients.get(inst.key)
+    if (client is None or client.url != inst.url or client.editor_pid != inst.pid
+            or client.python_tool != binding):
+        client = UEMCPClient(inst.url, editor_pid=inst.pid, python_tool=binding)
+        _clients[inst.key] = client
+    return inst, client
+
+
+def get_client(instance_id: str | None) -> UEMCPClient | None:
+    return get_editor_connection(instance_id)[1]
 
 
 def get_ue_client_factory():
@@ -109,10 +116,13 @@ def create_hub_mcp() -> FastMCP:
     mcp = FastMCP(
         "UnrealMCPHub",
         instructions=(
-            "UnrealMCPHub manages Unreal Engine development lifecycle. "
-            "Use setup_project to configure a project first. "
-            "Use launch_editor to start UE, discover_instances to find running editors, "
-            "and ue_* tools to interact with the engine."
+            "Use help(topic='workflow') for the UnrealHub guide. "
+            "Check ue_status and match the .uproject path before editing. Select the intended instance with manage_instance. "
+            "An online instance can be used without project setup. If no target is online, discover running editors or use setup_project and launch_editor. "
+            "Check ue_capabilities before running Python and use ue_list_tools for live tool schemas. "
+            "Use domain for RemoteMCP and toolset for Epic native groups, then invoke with ue_call. "
+            "For multi-step edits, inspect before mutating, save assets and levels, and reload to verify. "
+            "After execution_unknown, inspect the editor before attempting the operation again."
         ),
     )
 
@@ -121,20 +131,26 @@ def create_hub_mcp() -> FastMCP:
         uproject_path: str,
         engine_root: str = "",
         name: str = "",
-        port: int = 8422,
+        port: int | None = None,
+        mcp_mode: str = "remote",
         install_plugin: bool = True,
         plugin_repo: str = "",
         plugin_local_path: str = "",
+        python_tool: str = "",
+        python_script_parameter: str = "script",
     ) -> str:
         """One-stop project onboarding: configure project and install RemoteMCP plugin.
 
         uproject_path: Full path to the .uproject file (required).
         engine_root: Engine installation root (auto-detected from .uproject if empty).
         name: Project name (auto-detected from filename if empty).
-        port: MCP port for this project (default 8422).
-        install_plugin: Auto-install RemoteMCP plugin, enable it, and install Python deps (default True).
+        port: MCP port (defaults to 8000 for native mode, 8422 for RemoteMCP).
+        mcp_mode: 'native' for UE's built-in ModelContextProtocol server, or 'remote' for RemoteMCP.
+        install_plugin: Auto-install RemoteMCP plugin in remote mode (default True).
         plugin_repo: GitHub zip URL for RemoteMCP plugin (optional, configures download source).
         plugin_local_path: Local path to RemoteMCP directory (optional, highest install priority).
+        python_tool: Optional full MCP tool name for a project tool that implements the result-variable contract.
+        python_script_parameter: String parameter receiving the script in python_tool.
 
         After setup, run build_project() then launch_editor() to start working.
         """
@@ -174,8 +190,14 @@ def create_hub_mcp() -> FastMCP:
         except ValueError as e:
             return f"Path validation failed: {e}"
 
+        if mcp_mode not in ("native", "remote"):
+            return "Invalid mcp_mode. Use 'native' or 'remote'."
+        if port is None:
+            port = 8000 if mcp_mode == "native" else 8422
+
         entry = config.save_project(
-            name, str(uproject), resolved_engine, engine_assoc, port
+            name, str(uproject), resolved_engine, engine_assoc, port, mcp_mode,
+            python_tool=python_tool, python_script_parameter=python_script_parameter,
         )
 
         lines = [
@@ -183,10 +205,16 @@ def create_hub_mcp() -> FastMCP:
             f"  .uproject: {uproject}",
             f"  Engine: {resolved_engine}",
             f"  Association: {engine_assoc or 'custom'}",
-            f"  MCP Port: {port}",
+            f"  MCP Port: {port} ({mcp_mode})",
         ]
         if missing:
             lines.append(f"\n  Warnings (missing paths): {', '.join(missing)}")
+
+        if mcp_mode == "native":
+            lines.append(
+                "\nNative MCP mode uses the engine's ModelContextProtocol and All Toolsets plugins; "
+                "enable both in the editor or .uproject."
+            )
 
         if plugin_repo:
             config.set_plugin_repo(plugin_repo)
@@ -200,7 +228,7 @@ def create_hub_mcp() -> FastMCP:
             else:
                 lines.append(f"  WARNING: Invalid plugin_local_path (no RemoteMCP.uplugin): {plugin_local_path}")
 
-        if install_plugin:
+        if install_plugin and mcp_mode == "remote":
             from unrealhub.tools.install_tools import perform_install_plugin
             lines.append("\n--- Plugin Install ---")
             install_result = await perform_install_plugin(config, str(uproject))
@@ -229,7 +257,7 @@ def create_hub_mcp() -> FastMCP:
         for name, entry in projects.items():
             marker = " *" if name == active_name else ""
             lines.append(
-                f"  {name}{marker}: {entry.uproject_path} (engine: {entry.engine_root}, port: {entry.mcp_port})"
+                f"  {name}{marker}: {entry.uproject_path} (engine: {entry.engine_root}, MCP: {entry.mcp_mode} on {entry.mcp_port})"
             )
         lines.append(f"\nActive project: {active_name or '(none)'}")
         return "\n".join(lines)
@@ -342,7 +370,7 @@ def create_hub_mcp() -> FastMCP:
     register_discovery_tools(mcp, get_config, get_state)
     register_monitor_tools(mcp, get_state, get_watcher)
     register_log_tools(mcp, get_config, get_state)
-    register_proxy_tools(mcp, get_state, get_client)
+    register_proxy_tools(mcp, get_state, get_editor_connection)
     register_session_tools(mcp, get_state)
     register_help_tools(mcp)
 

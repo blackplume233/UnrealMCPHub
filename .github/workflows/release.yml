@@ -72,6 +72,7 @@ jobs:
             --onefile \
             --name unrealhub \
             --collect-all unrealhub \
+            --add-data "$PWD/skills/use-unrealhub/SKILL.md:unrealhub/_data" \
             --hidden-import uvicorn.logging \
             --hidden-import uvicorn.loops \
             --hidden-import uvicorn.loops.auto \

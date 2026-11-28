@@ -5,22 +5,17 @@ import time
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from unrealhub.tool_catalog import CatalogError, dispatch_arguments
 from unrealhub.utils.process import find_unreal_editor_processes, is_process_alive
 
 logger = logging.getLogger(__name__)
 
 
-def register_proxy_tools(mcp: FastMCP, get_state, get_client) -> None:
-    """
-    get_state: callable returning StateStore
-    get_client: callable(instance_id: str | None) -> UEMCPClient | None
-        If instance_id is None, returns client for active instance.
-    """
+def register_proxy_tools(mcp: FastMCP, get_state, get_connection) -> None:
 
-    def _offline_message() -> str:
+    def _offline_message(active) -> str:
         state = get_state()
         summary = state.list_instances_summary()
-        active = state.get_active_instance()
         if active and active.status == "offline" and active.crash_count > 0:
             return (
                 f"UE instance '{active.key}' is OFFLINE (crashed x{active.crash_count}).\n"
@@ -35,11 +30,15 @@ def register_proxy_tools(mcp: FastMCP, get_state, get_client) -> None:
 
     def _format_tool_result(result: dict[str, Any]) -> str:
         if not result.get("success", False):
-            return f"[UE Tool Error] {result.get('error', 'Unknown error')}"
+            code = result.get("code", "tool_rejected")
+            return f"[UE Tool Error] {code}: {result.get('error', 'Unknown error')}"
 
         content = result.get("content")
         if not isinstance(content, list):
             return str(content) if content is not None else "(empty result)"
+
+        if not content and result.get("structuredContent") is not None:
+            return json.dumps(result["structuredContent"], ensure_ascii=False)
 
         parts: list[str] = []
         for item in content:
@@ -143,6 +142,7 @@ def register_proxy_tools(mcp: FastMCP, get_state, get_client) -> None:
             )
         if client:
             client._reachable = False
+            client.catalog.invalidate()
 
     def _crash_message(active) -> str:
         pid_info = f" (PID {active.pid})" if active and active.pid else ""
@@ -169,7 +169,7 @@ def register_proxy_tools(mcp: FastMCP, get_state, get_client) -> None:
         """Get the status of the current active UE instance.
         Shows: online/offline/crashed, PID, port, project path."""
         state = get_state()
-        active = state.get_active_instance()
+        active, _ = get_connection()
         if not active:
             return "No active instance.\n" + (
                 state.list_instances_summary() or "No instances registered. Run discover_instances()."
@@ -186,224 +186,189 @@ def register_proxy_tools(mcp: FastMCP, get_state, get_client) -> None:
         ]
         return "\n".join(lines)
 
+    async def _with_editor(operation, *, execution: bool = False):
+        state = get_state()
+        active, client = get_connection()
+        if not client:
+            return {"code": "editor_offline", "error": _offline_message(active)}
+
+        pid = _refresh_pid_if_stale(state, active)
+        if pid != client.editor_pid:
+            client.catalog.invalidate()
+        try:
+            return await _with_crash_guard(operation(active, client), pid)
+        except _UECrashed:
+            _handle_crash(state, active, client)
+            message = _crash_message(active)
+            return {"code": "execution_unknown" if execution else "editor_crashed", "error": message}
+        except CatalogError as exc:
+            crash = _check_crash_fallback(True, state, active, client)
+            snapshot = client.catalog.snapshot
+            return {
+                "code": "editor_crashed" if crash else "capability_unknown",
+                "error": crash or str(exc),
+                "last_catalog_at": snapshot.refreshed_at_iso if snapshot else None,
+            }
+
+    def _display(value) -> str:
+        if isinstance(value, str):
+            return value
+        if "error" in value:
+            return f"[{value['code']}] {value['error']}"
+        return json.dumps(value, ensure_ascii=False, indent=2)
+
+    async def _invoke(active, client, name, arguments, *, log_name=None, native_python=False):
+        start = time.monotonic()
+        result = await client.call_tool(name, arguments)
+        state = get_state()
+        state.record_tool_call(active.key, log_name or name, result["success"],
+                               (time.monotonic() - start) * 1000)
+        crash = _check_crash_fallback(not result["success"], state, active, client)
+        if crash:
+            return {"code": "execution_unknown", "error": crash}
+        formatted = _format_tool_result(result)
+        if native_python and result["success"]:
+            payload = result.get("structuredContent")
+            if payload is None:
+                try:
+                    payload = json.loads(formatted)
+                except ValueError:
+                    return formatted
+            if isinstance(payload, dict) and set(payload) == {"returnValue"}:
+                value = payload["returnValue"]
+                return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        return formatted
+
     @mcp.tool()
     async def ue_list_domains() -> str:
-        """List all available tool domains from the active UE instance.
+        """List RemoteMCP domains or the current native Unreal MCP toolsets."""
+        async def list_domains(active, client):
+            catalog = await client.catalog.current()
+            discovery = catalog.remote_tool("get_dispatch")
+            if discovery:
+                result = await client.call_tool(discovery["name"], {"domain": ""})
+                formatted = _format_tool_result(result)
+                if catalog.toolsets and result["success"]:
+                    formatted += "\n\nNative toolsets:\n" + "\n".join(catalog.toolsets)
+                return formatted
+            if catalog.toolsets:
+                return {"toolsets": catalog.toolsets}
+            return "Direct MCP tools:\n" + "\n".join(sorted(catalog.tools))
 
-        Returns domain names with descriptions. Use ue_list_tools(domain="<name>")
-        to see tools within a specific domain, then ue_call() to invoke them.
-        """
-        client = get_client(None)
-        if not client:
-            return _offline_message()
-
-        state = get_state()
-        active = state.get_active_instance()
-        pid = _refresh_pid_if_stale(state, active)
-
-        try:
-            result = await _with_crash_guard(
-                client.call_tool("get_dispatch", {"domain": ""}), pid
-            )
-        except _UECrashed:
-            _handle_crash(state, active, client)
-            return _crash_message(active)
-
-        crash_msg = _check_crash_fallback(
-            not result.get("success"), state, active, client
-        )
-        if crash_msg:
-            return crash_msg
-
-        if not result.get("success"):
-            return _format_tool_result(result)
-
-        raw_text = _format_tool_result(result)
-        try:
-            data = json.loads(raw_text)
-        except (json.JSONDecodeError, TypeError):
-            return raw_text
-
-        domains_info = data.get("domains_info", [])
-        domain_names = data.get("domains", [])
-
-        if not domains_info and not domain_names:
-            return "No domains registered on the active UE instance."
-
-        inst_key = active.key if active else "unknown"
-        lines = [f"UE Instance '{inst_key}' has {len(domains_info or domain_names)} domain(s):\n"]
-        if domains_info:
-            for info in domains_info:
-                name = info.get("domain", "?")
-                desc = info.get("description", "")
-                lines.append(f"  {name}: {desc}" if desc else f"  {name}")
-        else:
-            for name in domain_names:
-                lines.append(f"  {name}")
-
-        lines.append("")
-        lines.append("Use ue_list_tools(domain=\"<name>\") to see tools in a domain.")
-        return "\n".join(lines)
+        return _display(await _with_editor(list_domains))
 
     @mcp.tool()
-    async def ue_list_tools(domain: str = "") -> str:
-        """List available tools from the active UE instance.
+    async def ue_list_tools(domain: str = "", refresh: bool = False, toolset: str = "") -> str:
+        """List live MCP tools with their schemas and any native toolsets.
 
-        domain: If empty, lists all MCP-level tools with parameter schemas.
-                If specified, queries the dispatch system for tools in that domain.
-
-        Use this to discover available tools before calling ue_call().
+        Specify toolset to expand a native group, or domain for a RemoteMCP group.
+        Set refresh to re-read the editor's directory and discard cached descriptions.
         """
-        client = get_client(None)
-        if not client:
-            return _offline_message()
+        async def list_tools(active, client):
+            catalog = await client.catalog.current(refresh=refresh)
+            discovery = catalog.remote_tool("get_dispatch")
+            if domain and not toolset and domain not in catalog.toolsets and discovery:
+                result = await client.call_tool(discovery["name"], {"domain": domain})
+                return _format_tool_result(result)
+            scope = toolset or domain
+            if scope in catalog.toolsets:
+                tools = await client.catalog.describe(catalog, scope)
+            elif scope:
+                tools = {name: tool for name, tool in catalog.tools.items()
+                         if name.startswith(f"{scope}.")}
+                if not tools:
+                    return {"code": "toolset_unavailable", "error": f"Unknown toolset: {scope}"}
+            else:
+                tools = catalog.tools
+            return {"instance": active.key, "tools": list(tools.values()), "toolsets": catalog.toolsets}
 
-        state = get_state()
-        active = state.get_active_instance()
-        pid = _refresh_pid_if_stale(state, active)
-
-        if domain:
-            try:
-                result = await _with_crash_guard(
-                    client.call_tool("get_dispatch", {"domain": domain}), pid
-                )
-            except _UECrashed:
-                _handle_crash(state, active, client)
-                return _crash_message(active)
-            crash_msg = _check_crash_fallback(
-                not result.get("success"), state, active, client
-            )
-            if crash_msg:
-                return crash_msg
-            return _format_tool_result(result)
-
-        try:
-            tools = await _with_crash_guard(client.list_tools(), pid)
-        except _UECrashed:
-            _handle_crash(state, active, client)
-            return _crash_message(active)
-        crash_msg = _check_crash_fallback(not tools, state, active, client)
-        if crash_msg:
-            return crash_msg
-
-        if not tools:
-            return "No tools returned from UE instance."
-
-        inst_key = active.key if active else "unknown"
-        lines = [f"UE Instance '{inst_key}' has {len(tools)} tool(s):\n"]
-        for t in tools:
-            lines.append(f"### {t.get('name', '?')}")
-            if t.get("description"):
-                lines.append(f"  {t['description'][:200]}")
-            schema = t.get("inputSchema", {})
-            props = schema.get("properties", {})
-            if props:
-                required = set(schema.get("required", []))
-                params = []
-                for pname, pinfo in props.items():
-                    ptype = pinfo.get("type", "any")
-                    req = " (required)" if pname in required else ""
-                    desc = pinfo.get("description", "")
-                    params.append(
-                        f"    {pname}: {ptype}{req}"
-                        + (f" - {desc[:80]}" if desc else "")
-                    )
-                lines.append("  Parameters:")
-                lines.extend(params)
-            lines.append("")
-
-        return "\n".join(lines)
+        return _display(await _with_editor(list_tools))
 
     @mcp.tool()
     async def ue_call(
         tool_name: str, arguments: dict[str, Any] | None = None, domain: str = ""
     ) -> str:
-        """Call a tool on the active UE instance.
+        """Call a discovered UE MCP tool by name, including qualified native tool names.
 
-        tool_name: Name of the tool (e.g. 'search_console_commands').
-        arguments: Tool arguments as a dict (e.g. {"keyword": "stat"}).
-        domain: If specified, calls via the dispatch system (e.g. 'level', 'blueprint').
-                If empty, calls the tool directly.
-
-        Use ue_list_tools() first to see available tools and their parameter schemas.
+        The domain argument also supports the existing RemoteMCP domain dispatch.
         """
-        client = get_client(None)
-        if not client:
-            return _offline_message()
+        args = arguments or {}
 
-        state = get_state()
-        active = state.get_active_instance()
-        pid = _refresh_pid_if_stale(state, active)
-        start = time.time()
+        async def call(active, client):
+            previous = client.catalog.snapshot
+            catalog = await client.catalog.current()
+            binding = await client.catalog.resolve(catalog, tool_name, domain)
+            dispatch = catalog.remote_tool("call_dispatch_tool") if domain else None
+            if binding is None and not dispatch and catalog is previous:
+                catalog = await client.catalog.current(refresh=True)
+                binding = await client.catalog.resolve(catalog, tool_name, domain)
+                dispatch = catalog.remote_tool("call_dispatch_tool") if domain else None
+            if binding is None and dispatch and domain not in catalog.toolsets:
+                schema = dispatch.get("inputSchema", {}).get("properties", {}).get("arguments", {})
+                variants = [schema, *schema.get("anyOf", []), *schema.get("oneOf", [])]
+                payload = args if any(value.get("type") == "object" for value in variants) else json.dumps(args)
+                return await _invoke(active, client, dispatch["name"], {
+                    "domain": domain, "tool_name": tool_name, "arguments": payload,
+                }, log_name=f"{domain}/{tool_name}")
+            if binding is None:
+                return {"code": "tool_unavailable", "error": f"Tool '{tool_name}' is absent from the editor directory. Use ue_list_tools()."}
+            name, scoped = binding
+            if scoped:
+                return await _invoke(active, client, name, dispatch_arguments(scoped, args),
+                                     log_name=scoped["name"])
+            return await _invoke(active, client, name, args)
 
-        if domain:
-            coro = client.call_tool(
-                "call_dispatch_tool",
-                {
-                    "domain": domain,
-                    "tool_name": tool_name,
-                    "arguments": json.dumps(arguments) if arguments else "{}",
-                },
-            )
-            log_name = f"{domain}/{tool_name}"
-        else:
-            coro = client.call_tool(tool_name, arguments or {})
-            log_name = tool_name
+        return _display(await _with_editor(call, execution=True))
 
-        try:
-            result = await _with_crash_guard(coro, pid)
-        except _UECrashed:
-            _handle_crash(state, active, client)
-            return _crash_message(active)
+    @mcp.tool()
+    async def ue_capabilities(refresh: bool = False) -> dict[str, Any]:
+        """Report Hub capabilities mapped to tools in the current editor."""
+        async def capabilities(active, client):
+            catalog = await client.catalog.current(refresh=refresh)
+            binding = await client.catalog.python_binding(catalog)
+            entry = {"id": "python.execute", "version": 1, "status": "unavailable"}
+            if binding:
+                tool, parameter, provider, script_format = binding
+                entry.update(status="available", tool=tool["name"], script_parameter=parameter,
+                             provider=provider, script_format=script_format)
+                if provider == "native":
+                    entry["limits"] = ["Uses native editor Python validation and access settings",
+                                       "print output is written to LogPython"]
+            return {"instance": active.key, "catalog_at": catalog.refreshed_at_iso, "capabilities": [entry]}
 
-        duration = (time.time() - start) * 1000
-
-        if active:
-            state.record_tool_call(active.key, log_name, result["success"], duration)
-            state.save()
-
-        crash_msg = _check_crash_fallback(
-            not result.get("success"), state, active, client
-        )
-        if crash_msg:
-            return crash_msg
-
-        return _format_tool_result(result)
+        result = await _with_editor(capabilities)
+        if "error" in result:
+            result["capabilities"] = [{"id": "python.execute", "version": 1, "status": "unknown"}]
+        return result
 
     @mcp.tool()
     async def ue_run_python(script: str) -> str:
-        """Execute a Python script in the UE Editor. The 'result' variable will be returned.
-        Operates on the active instance (switch with manage_instance(action='use'))."""
-        client = get_client(None)
-        if not client:
-            return _offline_message()
+        """Execute Python in the active editor and return the script's result variable.
 
-        state = get_state()
-        active = state.get_active_instance()
-        pid = _refresh_pid_if_stale(state, active)
+        Use ue_capabilities() to check the binding. Assign a serializable value to
+        result to return it to the caller. Native Python sends print output to
+        LogPython and requires top-level imports. After execution_unknown,
+        inspect the editor before repeating a script that changes assets.
+        """
+        async def run_python(active, client):
+            previous = client.catalog.snapshot
+            catalog = await client.catalog.current()
+            binding = await client.catalog.python_binding(catalog)
+            if binding is None and catalog is previous:
+                catalog = await client.catalog.current(refresh=True)
+                binding = await client.catalog.python_binding(catalog)
+            if binding is None:
+                return {"code": "capability_unavailable",
+                        "error": "The editor has no compatible Python tool. Use ue_list_tools() to find available operations."}
 
-        start = time.time()
-        try:
-            result = await _with_crash_guard(
-                client.call_tool("run_python_script", {"script": script}), pid
-            )
-        except _UECrashed:
-            _handle_crash(state, active, client)
-            return _crash_message(active)
+            tool, parameter, provider, script_format = binding
+            name = tool["name"]
+            code = f"{script}\n\nlocals().get('result')" if provider == "native" else script
+            args = {parameter: {"content": code, "language": "Python"}
+                    if script_format == "code_block" else code}
+            if "toolset" in tool:
+                return await _invoke(active, client, "call_tool", dispatch_arguments(tool, args),
+                                     log_name=name, native_python=provider == "native")
+            return await _invoke(active, client, name, args, native_python=provider == "native")
 
-        duration = (time.time() - start) * 1000
-
-        if active:
-            state.record_tool_call(
-                active.key, "run_python_script", result["success"], duration
-            )
-            state.save()
-
-        crash_msg = _check_crash_fallback(
-            not result.get("success"), state, active, client
-        )
-        if crash_msg:
-            return crash_msg
-
-        return _format_tool_result(result)
-
+        return _display(await _with_editor(run_python, execution=True))

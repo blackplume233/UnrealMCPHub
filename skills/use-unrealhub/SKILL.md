@@ -19,15 +19,13 @@ allowed-tools: Bash, Read, Write, Edit, Glob, Grep, CallMcpTool
 每次涉及 UE 操作前，按此流程决策：
 
 ```
-项目已配置? ──No──> setup_project(uproject_path="...")
-      │Yes
+ue_status() 已显示目标编辑器在线? ──Yes──> 核对项目路径后使用 UE 工具
+      │No
       ▼
-编辑器在线? ──No──> 需要编译? ─Yes─> launch_editor()   # launch_editor 会先编译再启动
-      │Yes              │No
-      │                 ▼
-      │            launch_editor()
+discover_instances(rescan=true) 找到目标? ──Yes──> manage_instance(action="use") → ue_status()
+      │No
       ▼
-正常使用 UE 工具
+需要启动项目时，检查或执行 setup_project()，再调用 launch_editor()
       │
 遇到崩溃? ──Yes──> get_log(source="crash") → launch_editor(action="restart")
       │No
@@ -39,7 +37,7 @@ allowed-tools: Bash, Read, Write, Edit, Glob, Grep, CallMcpTool
 
 | 类别 | 工具 | 关键参数 | 用途 |
 |------|------|----------|------|
-| **项目** | `setup_project` | uproject_path, install_plugin | 一站式项目配置 |
+| **项目** | `setup_project` | uproject_path, mcp_mode, port, install_plugin | 配置项目；UE 5.8 原生 MCP 用 `mcp_mode="native"`（默认端口 8000），RemoteMCP 用 `mcp_mode="remote"`（默认端口 8422） |
 | | `get_project_config` | — | 查看配置 |
 | | `hub_status` | — | Hub 全局状态 |
 | **编译** | `build_project` | action, target, configuration | UBT 编译/打包 |
@@ -51,14 +49,23 @@ allowed-tools: Bash, Read, Write, Edit, Glob, Grep, CallMcpTool
 | | `get_log` | source, tail_lines | 日志读取 |
 | **代理** | `ue_status` | — | UE 实例状态 |
 | | `ue_list_domains` | — | 列出所有 domain 及描述 |
-| | `ue_list_tools` | domain | 列出 UE 工具（含参数 schema） |
+| | `ue_list_tools` | domain, toolset, refresh | 列出当前编辑器的工具和参数 Schema，也可展开原生工具集或刷新目录 |
+| | `ue_capabilities` | refresh | 查询当前编辑器的 Python 能力和实际绑定 |
 | | `ue_call` | tool_name, arguments, domain | 调用 UE 工具 |
 | | `ue_run_python` | script | 执行 Python 脚本 |
 | **会话** | `add_note` | content | 添加笔记 |
 | | `get_session` | scope, format | 查看会话 |
 | **帮助** | `help` | topic | 获取使用指南（按 topic 分段：compile, launch, pie, slate, umg, full 等） |
 
+开始操作前调用 `ue_status()`，核对实例、项目路径和端口。目标实例已经在线时直接操作。存在多个实例时用 `manage_instance(action="use", instance="<实例键>")` 选择并再次核对状态。
+
+- RemoteMCP 领域工具通过 `ue_list_domains()` 和 `ue_list_tools(domain="<领域>")` 查找，再通过 `ue_call(..., domain="<领域>")` 调用。这也适用于注册到 Epic 原生服务的 RemoteMCP 工具。
+- Epic 原生模式先用 `ue_list_tools()` 发现工具集。用 `ue_list_tools(toolset="<完整工具集名称>")` 查看组内工具和参数，再将工具全名传给 `ue_call`。平铺模式直接列出工具和 Schema。工具集很大时，若目录公布 `describe_tools`，可用 `ue_call("describe_tools", {"tool_names": ["<工具全名>"]})` 单独取 Schema。原生工具有 `annotations.accessMode` 时，可用它区分只读与修改操作。工具集变化后用 `ue_list_tools(refresh=true)` 刷新。
+- 运行 Python 前调用 `ue_capabilities()`，确认 `python.execute` 可用并查看实际绑定。脚本用 `result` 返回可序列化的检查结果。原生 Python 的 `print` 输出进入 `LogPython`，导入语句放在脚本顶层。上游工具说明要求查阅使用说明时，通过发现到的工具全名调用对应的帮助工具。
+- 多步骤编辑先读取现状，再分阶段修改和检查。分别保存资产与地图，重新加载后核对结果。收到 `execution_unknown` 时先检查编辑器状态和已有产物，再决定是否继续写入。无渲染启动或精简插件配置可能缺少部分编辑器子系统，先确认所需子系统可用。工具参数区分资产名与完整内容路径，按当前工具说明提供。
+
 ### 1.3 Domain 工具
+
 
 UE 端工具按领域（domain）分组。**Domain 列表随 UE 插件扩展而动态增长**，不要假设固定的 domain 集合。
 已知 domain 仅供参考：level, blueprint, umg, edgraph, behaviortree, slate —— 实际可用 domain 以运行时查询结果为准。
@@ -88,7 +95,7 @@ ue_call("spawn_actor", {...}, domain="level")          # 调用域工具
 #### `discover_instances(rescan=True)` 流程
 
 ```
-Phase 1: 扫描优先端口 [8422, 8423, 8424, 8425]（<1 秒）
+Phase 1: 扫描优先端口 [8000, 8422, 8423, 8424, 8425]（<1 秒）
 Phase 2: 若 Phase 1 未发现任何实例 → 扩展扫描 8000-8999（3-5 秒）
 Phase 3: 标记未响应端口的在线实例为 offline
 Phase 4: 对每个响应端口执行 identify + upsert
@@ -358,8 +365,8 @@ def spawn_mesh(asset, x, y, z, sx, sy, sz, label=''):
 
 ## Part 7: 行为准则
 
-1. **配置优先**：任何 UE 操作前确认 `get_project_config()` 有配置
-2. **代理优先**：`ue_run_python` > `ue_call` > `ue_list_tools` 按频率排序
+1. **核对目标**：用 `ue_status()` 确认活动编辑器及项目路径。启动项目时用 `get_project_config()` 检查配置。
+2. **先发现再调用**：用 `ue_list_tools` 查看工具 Schema，或用 `ue_capabilities` 确认 Python 可用，再选择 `ue_call` 或 `ue_run_python`。
 3. **崩溃韧性**：离线/崩溃时不放弃，按流程恢复
 4. **内存意识**：编译失败时先诊断是内存还是代码问题
 5. **弹窗预防**：启动时加 `-unattended` 参数

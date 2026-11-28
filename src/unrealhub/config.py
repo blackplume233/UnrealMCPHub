@@ -12,13 +12,16 @@ class ProjectEntry(BaseModel):
     engine_root: str
     engine_association: str = ""
     mcp_port: int = 8422
+    mcp_mode: str = "remote"
+    python_tool: str = ""
+    python_script_parameter: str = "script"
     configured_at: str = ""
 
 
 PLUGIN_GITHUB_OWNER = "blackplume233"
 PLUGIN_GITHUB_REPO = "UnrealRemoteMCP"
 
-PLUGIN_TAG = "v1.0.0"
+PLUGIN_TAG = "v1.1.0"
 
 def _plugin_zip_url(ref: str = PLUGIN_TAG) -> str:
     """Build the GitHub archive download URL for a given git ref (tag or branch)."""
@@ -34,7 +37,7 @@ DEFAULT_PLUGIN_REPO = _plugin_zip_url(PLUGIN_TAG)
 class HubConfig(BaseModel):
     projects: dict[str, ProjectEntry] = {}
     active_project: str = ""
-    scan_ports: list[int] = [8422, 8423, 8424, 8425]
+    scan_ports: list[int] = [8000, 8422, 8423, 8424, 8425]
     scan_ports_extended: list[int] = list(range(8000, 9000))
     plugin_repo: str = DEFAULT_PLUGIN_REPO
     plugin_local_cache: str = ""
@@ -77,12 +80,19 @@ class ProjectConfig:
         engine_root: str,
         engine_association: str = "",
         port: int = 8422,
+        mcp_mode: str = "remote",
+        *,
+        python_tool: str = "",
+        python_script_parameter: str = "script",
     ) -> ProjectEntry:
         entry = ProjectEntry(
             uproject_path=uproject_path,
             engine_root=engine_root,
             engine_association=engine_association,
             mcp_port=port,
+            mcp_mode=mcp_mode,
+            python_tool=python_tool,
+            python_script_parameter=python_script_parameter,
             configured_at=datetime.now().isoformat(),
         )
         self._config.projects[name] = entry
@@ -113,7 +123,7 @@ class ProjectConfig:
         return dict(self._config.projects)
 
     def get_scan_ports(self) -> list[int]:
-        return list(self._config.scan_ports)
+        return list(dict.fromkeys([8000, *self._config.scan_ports]))
 
     def get_extended_ports(self) -> list[int]:
         return list(self._config.scan_ports_extended)

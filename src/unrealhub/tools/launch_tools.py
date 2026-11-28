@@ -168,7 +168,7 @@ def register_launch_tools(
 
     async def _start_editor(config, state, paths, project, headless, extra_args,
                             exec_cmds, wait_for_mcp, timeout,
-                            build_config="Development") -> str:
+                            build_config="Development", mcp_mode="remote") -> str:
         """Launch editor subprocess, optionally wait for MCP."""
         if build_config != "Development":
             editor_exe = UEPathResolver.editor_exe_for_config(
@@ -185,9 +185,16 @@ def register_launch_tools(
         cmd = [editor_exe, paths.uproject_path]
         mode_label = build_config if build_config != "Development" else "normal"
 
+        if mcp_mode == "native":
+            cmd.extend([
+                "-ModelContextProtocolStartServer",
+                f"-ModelContextProtocolPort={project.mcp_port}",
+            ])
+            mode_label += " +native MCP"
+
         if headless:
             cmd.extend(["-nullrhi", "-nosplash", "-unattended"])
-            mode_label = "headless (-nullrhi)"
+            mode_label = "headless (-nullrhi)" + (" +native MCP" if mcp_mode == "native" else "")
 
         if exec_cmds:
             cmd.append(f'-ExecCmds="{exec_cmds}"')
@@ -241,10 +248,14 @@ def register_launch_tools(
             await asyncio.sleep(poll_interval)
             poll_interval = min(poll_interval + 1.0, 10.0)
 
+        mode_guidance = (
+            "Check that Unreal MCP and All Toolsets are enabled and the native server is available."
+            if mcp_mode == "native"
+            else "Check if RemoteMCP plugin is enabled and MCP.Start has been run."
+        )
         return (
             f"Editor launched ({mode_label}, PID: {editor_pid}) but MCP did not "
-            f"become ready within {timeout}s.\n"
-            "Check if RemoteMCP plugin is enabled and MCP.Start has been run."
+            f"become ready within {timeout}s. {mode_guidance}"
         )
 
     async def _compile_before_launch(
@@ -302,6 +313,10 @@ def register_launch_tools(
         project = config.get_active_project()
         if not project:
             return "No project configured. Call setup_project() first."
+
+        mcp_mode = getattr(project, "mcp_mode", "remote")
+        if mcp_mode not in ("native", "remote"):
+            return f"Unsupported configured MCP mode: {mcp_mode}"
 
         state = get_state()
 
@@ -441,6 +456,7 @@ def register_launch_tools(
                 config, state, paths, project,
                 headless, extra_args, exec_cmds, wait_for_mcp, timeout,
                 build_config,
+                mcp_mode,
             )
             return f"Stop: {kill_msg}\n{compile_msg}\n{start_msg}"
 
@@ -462,6 +478,7 @@ def register_launch_tools(
             config, state, paths, project,
             headless, extra_args, exec_cmds, wait_for_mcp, timeout,
             build_config,
+            mcp_mode,
         )
         return f"{compile_msg}\n{start_msg}"
 

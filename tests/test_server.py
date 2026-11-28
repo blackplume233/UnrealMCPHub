@@ -148,3 +148,31 @@ class TestCreateHubMcp:
         mcp = create_hub_mcp()
         assert mcp is not None
         assert mcp.name == "UnrealMCPHub"
+
+
+def test_selected_editor_keeps_its_own_catalog_and_rebinds_after_restart(tmp_home, monkeypatch):
+    from unrealhub import server
+
+    state = StateStore()
+    config = ProjectConfig()
+    config.save_project("Remote", "G:/Proj/Remote.uproject", "G:/UE", port=8422)
+    config.save_project("Native", "G:/Proj/Native.uproject", "G:/UE", port=8000,
+                        mcp_mode="native", python_tool="project.Tools.python")
+    state.upsert(8422, "G:/Proj/Remote.uproject", pid=10)
+    native = state.upsert(8000, "G:/Proj/Native.uproject", pid=20)
+    monkeypatch.setattr(server, "_state", state)
+    monkeypatch.setattr(server, "_config", config)
+    monkeypatch.setattr(server, "_clients", {})
+
+    _, remote_client = server.get_editor_connection()
+    assert state.set_active(native.key)
+    selected, native_client = server.get_editor_connection()
+    assert selected.key == native.key
+    assert remote_client.catalog is not native_client.catalog
+    assert native_client.python_tool == ("project.Tools.python", "script")
+
+    state.upsert(8000, "G:/Proj/Native.uproject", url="http://127.0.0.1:8000/mcp", pid=21)
+    _, restarted_client = server.get_editor_connection()
+    assert restarted_client.catalog is not native_client.catalog
+    assert restarted_client.editor_pid == 21
+    assert restarted_client.url == "http://127.0.0.1:8000/mcp"

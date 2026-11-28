@@ -36,10 +36,11 @@ _PART_TOPIC_MAP: dict[int, str] = {
 
 
 def _load_skill() -> str:
-    try:
-        return _SKILL_PATH.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return ""
+    packaged = Path(__file__).resolve().parents[1] / "_data" / "SKILL.md"
+    for path in (_SKILL_PATH, packaged):
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+    return ""
 
 
 def _split_parts(text: str) -> dict[int, str]:
@@ -92,6 +93,7 @@ def register_help_tools(mcp: FastMCP) -> None:
 
         topic: specific section to retrieve.
           '' (default) — overview (Part 1: core workflow) + available topics.
+          'workflow'   — Part 1: choose an instance and discover available tools.
           'compile'    — Part 2: build & compile strategy.
           'launch'     — Part 3: editor launch & popup handling.
           'pie'        — Part 4: PIE testing.

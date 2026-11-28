@@ -145,3 +145,81 @@ class TestUEMCPClient:
 
             result = await UEMCPClient.probe_endpoint("http://localhost:8422/mcp")
             assert result is False
+
+@pytest.mark.asyncio
+async def test_catalog_reads_all_pages_and_processes_list_changed():
+    from contextlib import asynccontextmanager
+    from mcp import types
+
+    client = UEMCPClient("http://127.0.0.1:8000/mcp")
+    session = AsyncMock()
+    session.list_tools.side_effect = [
+        types.ListToolsResult(tools=[types.Tool(name="one", inputSchema={})], nextCursor="page2"),
+        types.ListToolsResult(tools=[types.Tool(name="two", inputSchema={"type": "object"})]),
+        types.ListToolsResult(tools=[types.Tool(name="three", inputSchema={})]),
+    ]
+
+    @asynccontextmanager
+    async def open_session():
+        yield session
+
+    with patch.object(client, "_open_session", side_effect=open_session):
+        first = await client.catalog.current()
+        assert set(first.tools) == {"one", "two"}
+        assert session.list_tools.await_args.kwargs["params"].cursor == "page2"
+        assert await client.catalog.current() is first
+        await client._handle_notification(types.ServerNotification(types.ToolListChangedNotification()))
+        assert set((await client.catalog.current()).tools) == {"three"}
+
+
+@pytest.mark.asyncio
+async def test_catalog_and_call_over_streamable_http():
+    from typing_extensions import TypedDict
+
+    import httpx
+    from mcp.server.fastmcp import FastMCP
+
+    from unrealhub.tool_catalog import dispatch_arguments
+
+    class DispatchResult(TypedDict):
+        toolset: str
+        tool: str
+        args: dict
+
+    server = FastMCP("Unreal Protocol Fixture", stateless_http=True, json_response=True)
+
+    @server.tool()
+    def list_toolsets() -> str:
+        return "- scene.Tools: scene operations"
+
+    @server.tool()
+    def describe_toolset(toolset_name: str) -> dict:
+        return {"name": toolset_name, "tools": [{
+            "name": "scene.Tools.list_actors", "inputSchema": {"type": "object"},
+        }]}
+
+    @server.tool()
+    def call_tool(toolset_name: str, tool_name: str, arguments: dict) -> DispatchResult:
+        return {"toolset": toolset_name, "tool": tool_name, "args": arguments}
+
+    app = server.streamable_http_app()
+    client = UEMCPClient("http://127.0.0.1:8000/mcp")
+    transport = httpx.ASGITransport(app=app)
+    with patch("unrealhub.ue_client.create_editor_http_client", return_value=None) as http_factory:
+        http_factory.side_effect = lambda url, timeout: httpx.AsyncClient(transport=transport, timeout=timeout)
+        async with server.session_manager.run():
+            catalog = await client.catalog.current()
+            name, tool = await client.catalog.resolve(catalog, "scene.Tools.list_actors", "")
+            result = await client.call_tool(name, dispatch_arguments(tool, {"limit": 2}))
+    assert result["success"]
+    assert result["structuredContent"] == {"toolset": "scene.Tools", "tool": "list_actors", "args": {"limit": 2}}
+
+
+def test_loopback_editor_ignores_invalid_environment_proxy(monkeypatch):
+    import httpx
+
+    from unrealhub.ue_client import create_editor_http_client
+
+    monkeypatch.setenv("NO_PROXY", "[::1]")
+    client = create_editor_http_client("http://127.0.0.1:8000/mcp", httpx.Timeout(1))
+    assert not client.trust_env

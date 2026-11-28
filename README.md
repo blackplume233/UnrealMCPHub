@@ -2,11 +2,13 @@
 
 Central management platform for Unreal Engine MCP instances — bridge between AI agents and UE across the full development lifecycle.
 
-Works with **[RemoteMCP](https://github.com/blackplume233/UnrealRemoteMCP)** (UE Editor plugin that exposes engine capabilities via MCP protocol). The Hub manages everything around it: install the plugin, compile, launch the editor, detect crashes, and transparently proxy all tool calls — so the AI agent only needs one MCP endpoint.
+Works with **[RemoteMCP](https://github.com/blackplume233/UnrealRemoteMCP)** and Unreal Engine 5.8's built-in **Unreal MCP**. The Hub manages project setup, editor lifecycle, instance discovery, crash monitoring, and tool proxying through a single MCP endpoint.
+
+For UE 5.8, configure a project with `setup_project(mcp_mode="native")`. This enables launch via Unreal's built-in ModelContextProtocol server on port 8000 and skips RemoteMCP installation. Native mode requires the engine's **Unreal MCP** and **All Toolsets** plugins.
 
 ```
-AI Agent ──► UnrealMCPHub ──► UE Editor + RemoteMCP plugin
-              (this repo)       (blackplume233/UnrealRemoteMCP)
+AI Agent ──► UnrealMCPHub ──► UE Editor
+              (this repo)       (RemoteMCP or UE 5.8 native MCP)
 ```
 
 > **RemoteMCP** runs **inside** UE Editor and provides 17+ tools across 6 domains (level, blueprint, umg, edgraph, behaviortree, slate).
@@ -139,7 +141,7 @@ You: "帮我编译并启动 UE 项目 D:/Projects/MyGame/MyGame.uproject"
 Agent: [calls setup_project, compile_project, launch_editor automatically]
 
 You: "在 UE 里创建一个蓝图 Actor"
-Agent: [calls ue_get_dispatch to find blueprint tools, then ue_call_dispatch]
+Agent: [calls ue_list_tools to find blueprint tools, then ue_call]
 
 You: "UE 崩溃了怎么办"
 Agent: [calls get_crash_report, shows crash info, offers restart_editor]
@@ -204,13 +206,20 @@ unrealhub launch                               # Launch editor
 
 | Tool | Description |
 |------|-------------|
-| `ue_run_python` | Execute Python script in UE |
+| `ue_run_python` | Execute editor Python when the current instance has a compatible tool |
+| `ue_capabilities` | Inspect current capabilities, tool bindings, and unavailable or unknown status |
 | `ue_call` | Call any UE MCP tool by name |
-| `ue_list_tools` | List all tools from UE instance |
-| `ue_get_dispatch` | List domain tools (level, blueprint, umg, etc.) |
-| `ue_call_dispatch` | Call a domain-specific tool |
-| `ue_test_state` | Test connection to UE |
+| `ue_list_tools` | List editor tools and native toolsets, with optional scope and refresh |
+| `ue_list_domains` | List RemoteMCP domains or native toolsets |
 | `ue_status` | Get active instance status |
+
+### Discovering editor tools
+
+Use `ue_list_tools(refresh=true)` to reload the active editor's tool directory after enabling or removing tools. Otherwise the Hub refreshes the directory on demand after 15 seconds, on a tool-list change notification received during an upstream session, or when a requested tool is absent from the cached directory.
+
+For native Unreal MCP in tool-search mode, the listing includes toolset names. Inspect a group with `ue_list_tools(toolset="<toolset>")`, then pass a qualified tool name and its arguments to `ue_call`. If tool search is disabled, the Hub lists native tools and their schemas directly. RemoteMCP domains still use the `domain` argument.
+
+Check `ue_capabilities()` before using `ue_run_python`. The Hub binds to RemoteMCP or a compatible native Python tool from the editor's directory. A project can also set `python_tool` and `python_script_parameter` in `setup_project` if its tool implements the same `result` variable contract. An `execution_unknown` response means the call may have reached the editor and was not retried.
 
 ## Architecture
 
@@ -232,10 +241,10 @@ unrealhub launch                               # Launch editor
                  │                              │                              │
                  ▼                              │  Streamable HTTP             │
          ┌───────────────┐              ┌──────▼──────────────────────────────▼────────┐
-         │ ~/.unrealhub  │              │  UE Editor + RemoteMCP (port 8422)            │
-         │ config.json   │              │  17+ tools: run_python, get_dispatch, etc.    │
-         │ state.json    │              │  6 domains: level, blueprint, umg, edgraph,   │
-         └───────────────┘              │             behaviortree, slate               │
+         │ ~/.unrealhub  │              │  UE Editor + RemoteMCP or native MCP (8422 / 8000) │
+         │ config.json   │              │  Toolsets depend on the selected backend.       │
+         │ state.json    │              │  RemoteMCP domains: level, blueprint, umg, etc. │
+         └───────────────┘              │          Domain names vary by plugin/toolset.    │
                                         └──────────────────────────────────────────────┘
 ```
 
@@ -251,8 +260,8 @@ uv run pytest tests/ -v  # Run tests (129 tests)
 ## Requirements
 
 - Python >= 3.11
-- Unreal Engine 5.x
-- [RemoteMCP](https://github.com/blackplume233/UnrealRemoteMCP) — UE Editor plugin (Hub can auto-install it via `install_plugin`)
+- Unreal Engine 5.x; UE 5.8+ for the built-in native MCP backend
+- [RemoteMCP](https://github.com/blackplume233/UnrealRemoteMCP) for RemoteMCP mode (Hub can auto-install it via `install_plugin`)
 
 ## License
 

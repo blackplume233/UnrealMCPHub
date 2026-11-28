@@ -9,7 +9,7 @@ import psutil
 
 from mcp.server.fastmcp import FastMCP
 
-from unrealhub.ue_client import UEMCPClient
+from unrealhub.ue_client import UEMCPClient, create_editor_http_client
 from unrealhub.utils.process import find_unreal_editor_processes
 
 logger = logging.getLogger(__name__)
@@ -46,7 +46,7 @@ async def probe_unreal_mcp(url: str, timeout: float = 3.0) -> dict | None:
     whose name contains "unreal" (case-insensitive). Returns None otherwise.
     """
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout)) as client:
+        async with create_editor_http_client(url, httpx.Timeout(timeout)) as client:
             resp = await client.post(url, json={
                 "jsonrpc": "2.0", "method": "initialize", "id": 1,
                 "params": {
@@ -182,15 +182,17 @@ async def _identify_instance(port: int, url: str) -> dict:
 # ------------------------------------------------------------------
 
 async def _scan_ports(ports: list[int]) -> list[dict]:
-    """Probe ports concurrently, return list of {port, url, server_name}."""
+    """Probe ports concurrently with a bounded number of in-flight requests."""
     results: list[dict] = []
+    semaphore = asyncio.Semaphore(64)
 
     async def _probe(port: int) -> None:
-        for url in _candidate_urls_for_port(port):
-            info = await probe_unreal_mcp(url, timeout=5.0)
-            if info:
-                results.append({"port": port, "url": url, **info})
-                return
+        async with semaphore:
+            for url in _candidate_urls_for_port(port):
+                info = await probe_unreal_mcp(url, timeout=5.0)
+                if info:
+                    results.append({"port": port, "url": url, **info})
+                    return
 
     await asyncio.gather(*(_probe(p) for p in ports))
     return results
@@ -376,7 +378,7 @@ def register_discovery_tools(mcp: FastMCP, get_config, get_state) -> None:
                     lines.append(f"  PID {pid}: {project}")
                 lines.append(
                     "\nUE is running but MCP endpoint not responding. "
-                    "Check if RemoteMCP plugin is enabled and loaded."
+                    "Check that Unreal MCP and All Toolsets plugins are enabled and the server is started."
                 )
             else:
                 lines.append("No UE Editor processes found. Is UE Editor running?")

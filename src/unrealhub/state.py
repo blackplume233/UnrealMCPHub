@@ -57,6 +57,7 @@ class StateStore:
     def __init__(self) -> None:
         self._instances: dict[str, InstanceState] = {}
         self._active_key: str = ""
+        self._selected_key: str = ""
         self._lock = threading.Lock()
         self._on_unregister_callbacks: list[Callable[[str], None]] = []
         self._load()
@@ -246,6 +247,8 @@ class StateStore:
                 if status == "online":
                     self._active_key = key
 
+            if upgraded_from and self._selected_key == upgraded_from:
+                self._selected_key = key
             result = self._instances[key]
 
         if upgraded_from:
@@ -294,12 +297,17 @@ class StateStore:
                     return candidate
             return inst
 
+    def get_selected_instance(self) -> InstanceState | None:
+        with self._lock:
+            return self._instances.get(self._selected_key)
+
     def set_active(self, identifier: str) -> bool:
         resolved = self._resolve(identifier)
         if resolved is None:
             return False
         with self._lock:
             self._active_key = resolved
+            self._selected_key = resolved
         self.save()
         return True
 
