@@ -63,16 +63,16 @@ jobs:
 
       - name: Install dependencies + PyInstaller
         run: |
-          uv sync
+          uv sync --no-editable
           uv pip install pyinstaller
+          uv run --no-sync python -c "from importlib.resources import files; assert files('unrealhub').joinpath('_data', 'SKILL.md').is_file()"
 
       - name: Build executable
         run: |
-          uv run pyinstaller \
+          uv run --no-sync pyinstaller \
             --onefile \
             --name unrealhub \
             --collect-all unrealhub \
-            --add-data "$PWD/skills/use-unrealhub/SKILL.md:unrealhub/_data" \
             --hidden-import uvicorn.logging \
             --hidden-import uvicorn.loops \
             --hidden-import uvicorn.loops.auto \

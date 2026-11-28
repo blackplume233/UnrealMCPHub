@@ -6,4 +6,4 @@ try:
     __version__ = version("unrealhub")
 except PackageNotFoundError:
     # Fallback for running directly from a source checkout without installed metadata.
-    __version__ = "0.4.0"
+    __version__ = "0.4.1"
